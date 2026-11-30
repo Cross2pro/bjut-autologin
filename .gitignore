@@ -1,0 +1,25 @@
+# ---- 凭据与账号 ----
+config.local.py
+accounts.json
+*.local.py
+
+# ---- 运行时产物 ----
+*.log
+*.lock
+.run.lock
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# ---- 虚拟环境 ----
+.venv/
+venv/
+env/
+
+# ---- 编译产物（按平台重新编译）----
+captcha_ocr
+
+# ---- 系统文件 ----
+.DS_Store
+Thumbs.db
+*.swp

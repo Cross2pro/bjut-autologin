@@ -1,0 +1,34 @@
+#!/bin/bash
+# 北工大校园网工具入口
+#
+# 用法:
+#   bjut quota       查询额度（含在线设备）
+#   bjut devices     查看在线设备
+#   bjut list        账号列表
+#   bjut             显示帮助
+#
+# 安装: 软链或复制到 PATH 中的目录，例如 ~/bin/bjut
+#   ln -sf "$PWD/bin/bjut" ~/bin/bjut
+set -u
+
+SELF="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+
+if [ -f "$SELF/bjut.py" ]; then
+    ROOT="$SELF"
+elif [ -f "$SELF/../bjut.py" ]; then
+    ROOT="$(cd "$SELF/.." && pwd)"
+else
+    echo "✘ 找不到 bjut.py，请检查安装路径" >&2
+    exit 1
+fi
+
+PY="$ROOT/.venv/bin/python"
+[ -x "$PY" ] || PY="$(command -v python3)"
+
+# 查询必须直连校园网，清掉所有代理变量
+unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy \
+      SAND_HTTPS_PROXY SAND_HTTP_PROXY SAND_ALL_PROXY
+export NO_PROXY="*" no_proxy="*"
+export PYTHONWARNINGS=ignore
+
+exec "$PY" "$ROOT/bjut.py" "$@"
