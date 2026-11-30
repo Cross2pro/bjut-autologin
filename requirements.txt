@@ -1,0 +1,5 @@
+requests>=2.28.0
+
+# 可选依赖：非 macOS 平台（Windows / Linux）使用 `bjut quota` / `bjut devices`
+# 查询自助服务系统额度与在线设备时需安装：
+# ddddocr>=1.4.11

@@ -1,0 +1,8 @@
+* text=auto
+*.py text eol=lf
+*.md text eol=lf
+*.sh text eol=lf
+bin/bjut text eol=lf
+bin/autologin text eol=lf
+*.ps1 text eol=crlf
+*.cmd text eol=crlf
