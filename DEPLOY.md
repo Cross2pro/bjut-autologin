@@ -1,127 +1,208 @@
-# 校园网自动登录 — 本机部署说明（macOS）
+# 校园网自动登录 — 跨平台部署与运维说明（Windows / macOS / Linux）
 
-## 目录
-- 推荐运行目录：`~/Library/Application Support/bjut-autologin/`
-  （原因：macOS TCC 禁止 launchd 任务读取 `~/Documents`，会导致 `Operation not permitted`，
-   因此可执行文件与 venv 建议放在非受保护的 Application Support 下；如需在工作目录访问，可建符号链接指向此处。）
-- Python 依赖：目录内自带 `.venv`（已安装 requests），不污染系统 Python。
+本文档介绍如何在 **Windows（计划任务）**、**macOS（`launchd`）** 与 **Linux（`systemd` / `cron`）** 上部署后台断网自动重连，以及额度计算、代理绕过等实现细节。
 
-## 定时探测
-- LaunchAgent：`~/Library/LaunchAgents/local.autologin.bjut.plist`
-- 间隔：`StartInterval = 600` 秒（每 10 分钟探测一次）
-- 开机/登录后自动加载并立即运行一次（`RunAtLoad = true`）
-- 逻辑：探测外网（baidu/qq/114）→ 已联网则跳过；断网则调用 `bjut_auto_login_with_config.py`
-  执行校园网认证登录，实现“断网自动重连”。
+---
 
-## 手动触发快捷指令
-```bash
-autologin
+## 一、Windows 部署（Task Scheduler 计划任务）
+
+### 1. 环境初始化
+
+在 PowerShell 中进入仓库目录：
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\pip install -r requirements.txt
+
+# 添加校园网默认账号
+.\.venv\Scripts\python bjut.py add
 ```
-（`~/bin/autologin` 已加入 `~/.zprofile` 的 PATH；新开终端或 `source ~/.zprofile` 后可用。）
 
-终端里手跑会**把完整探测/登录输出打到屏幕**，同时照旧写日志。实现方式：
-- `run.sh` 用 `[ -t 1 ]` 判断是否在终端；是则 `python -u ... | tee -a launchd.log`，
-  否则只 `>> launchd.log`。
-- `python -u` 关闭缓冲，输出实时逐行出现。
-- 交互运行结束时打印一行小结与日志路径，并以脚本真实返回码退出；
-  后台（launchd）运行时仍恒返回 0，避免调度被标红。
+如需在任意终端直接使用 `bjut` 与 `autologin` 命令，可将仓库下的 `bin` 目录添加到当前用户的 `Path` 环境变量：
 
-## 常用运维命令
+```powershell
+$binDir = (Resolve-Path .\bin).Path
+$userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+if ($userPath -notlike "*$binDir*") {
+    [Environment]::SetEnvironmentVariable("Path", "$userPath;$binDir", "User")
+}
+```
+
+### 2. 注册后台自动重连计划任务
+
+无需管理员权限即可在当前用户下创建定时任务 `BJUT-AutoLogin`：
+
+```powershell
+# 默认每 10 分钟探测一次，并在用户登录系统 15 秒后自动执行一次
+powershell -ExecutionPolicy Bypass -File .\setup_task_windows.ps1 setup
+
+# 自定义探测间隔（例如每 5 分钟）
+powershell -ExecutionPolicy Bypass -File .\setup_task_windows.ps1 setup -IntervalMinutes 5
+```
+
+说明：
+- 已默认开启 **`AllowStartIfOnBatteries`** 与 **`DontStopIfGoingOnBatteries`**，笔记本在不插电源使用电池时同样会自动重连。
+- 后台任务以 `-WindowStyle Hidden -NonInteractive` 调用 `run.ps1 -Quiet`，日志写入仓库目录下的 `autologin.log`。
+- `run.ps1` 内置基于进程 PID 的 `.run.lock` 互斥锁，若前一次未结束则跳过，若上次异常退出遗留陈旧锁会自动清理。
+
+### 3. Windows 常用运维命令
+
+```powershell
+.\setup_task_windows.ps1 test     # 在当前终端交互式跑一次探测与登录
+.\setup_task_windows.ps1 status   # 查看计划任务状态、上次结果与下次运行时间
+.\setup_task_windows.ps1 run      # 立即后台触发一次计划任务
+.\setup_task_windows.ps1 logs     # 查看 autologin.log 末尾 40 行
+.\setup_task_windows.ps1 remove   # 删除计划任务
+```
+
+---
+
+## 二、macOS 部署（`launchd`）
+
+### 1. 推荐目录与环境
+
+- 推荐运行目录：`~/Library/Application Support/bjut-autologin/`
+  （原因：macOS TCC 禁止 `launchd` 任务读取 `~/Documents` 等受保护目录，会导致 `Operation not permitted`；可执行文件与 `.venv` 建议放在 `Application Support` 下。）
+- 初始化虚拟环境并编译验证码识别组件（用于 `bjut quota`）：
+  ```bash
+  python3 -m venv .venv
+  ./.venv/bin/pip install -r requirements.txt
+  swiftc -O captcha_ocr.swift -o captcha_ocr
+  chmod +x run.sh bin/bjut bin/autologin
+  ln -sf "$PWD/bin/bjut" ~/bin/bjut
+  ln -sf "$PWD/bin/autologin" ~/bin/autologin
+  ```
+
+### 2. LaunchAgent 定时探测
+
+创建 `~/Library/LaunchAgents/local.autologin.bjut.plist`（`StartInterval = 600` 每 10 分钟探测一次，`RunAtLoad = true` 登录即运行）：
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>local.autologin.bjut</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>/Users/你的用户名/Library/Application Support/bjut-autologin/run.sh</string>
+        <string>-q</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>StartInterval</key>
+    <integer>600</integer>
+</dict>
+</plist>
+```
+
+常用运维命令：
+
 ```bash
+# 加载并启用任务
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.autologin.bjut.plist
 # 查看任务状态
 launchctl print gui/$(id -u)/local.autologin.bjut
-# 立即手动跑一次
+# 立即手动触发一次
 launchctl kickstart -k gui/$(id -u)/local.autologin.bjut
 # 查看日志
 tail -f "$HOME/Library/Application Support/bjut-autologin/launchd.log"
 # 停止/卸载
 launchctl bootout gui/$(id -u) local.autologin.bjut
-# 重新加载（改完 plist 后）
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.autologin.bjut.plist
 ```
 
-## 账号与网络类型
-多账号库在 `~/.config/bjut/accounts.json`（权限 0600）。首次运行会自动把 `config.py`
-里的账号迁移进来并设为默认。`autologin` 优先使用这里设置的默认账号，找不到才回退到 `config.py`。
+### 3. macOS 禁止强制门户自动弹窗
 
-登录时默认会**自动识别当前是有线还是无线**（优先匹配 `v46ip` 所属物理网卡，其次按路由与主接口判断；
-端口不通时自动回退另一个认证入口），无需在插网线 / 连 Wi-Fi 之间手动切换配置。
-如需强制指定，可传入环境变量：`BJUT_NETWORK_TYPE=wired autologin` 或 `BJUT_NETWORK_TYPE=wireless autologin`。
+macOS 默认在检测到校园网门户时弹出 `Captive Network Assistant`，弹窗关闭前会把网卡置于隔离态（导致 DNS/路由不可用、`autologin` 失败）。可全局关闭：
 
-## macOS 禁止强制门户自动弹窗
-macOS 默认在检测到校园网门户时弹出 `Captive Network Assistant`，弹窗关闭前会把网卡置于隔离态（导致 DNS/路由不可用、浏览器显示离线、`autologin` 失败）。
-已通过系统配置全局关闭：
 ```bash
 sudo defaults write /Library/Preferences/SystemConfiguration/com.apple.captive.control Active -boolean false
 ```
-如需恢复（例如外出连酒店/机场 Wi-Fi 想恢复自动弹窗）：
+
+如需恢复（例如外出连接酒店/机场 Wi-Fi）：
+
 ```bash
 sudo defaults delete /Library/Preferences/SystemConfiguration/com.apple.captive.control Active
 ```
 
-## 额度查询与多账号管理（`bjut`）
+---
+
+## 三、Linux 部署（`systemd --user` 或 `cron`）
+
+### 方案 A：使用 `setup_cron.sh`（快速配置）
+
 ```bash
-bjut                    # 帮助
-bjut quota              # 查询默认账号额度（含在线设备）
-bjut quota S202500000   # 查询指定账号（也可用别名）
-bjut devices            # 只看在线设备
-bjut list               # 查看账号列表（★ 标记默认账号）
-bjut add S202500000     # 添加账号，交互输入密码（也可 bjut add 账号 密码 别名）
-bjut use S202500000     # 设为默认登录账号
-bjut rm S202500000      # 删除账号
-bjut info [账号]        # 查看账号详情
-bjut whoami             # 当前默认账号
+chmod +x setup_cron.sh run.sh
+./setup_cron.sh setup
 ```
 
-### 额度数据来源与算法
-登录 `https://jfself.bjut.edu.cn`（Dr.COM 自助服务），抓取：
+### 方案 B：使用 `systemd --user` Timer
+
+1. 创建 `~/.config/systemd/user/bjut-autologin.service`：
+   ```ini
+   [Unit]
+   Description=BJUT Campus Network Auto-Login
+   After=network-online.target
+
+   [Service]
+   Type=oneshot
+   ExecStart=/bin/bash %h/bjut-autologin/run.sh -q
+   ```
+
+2. 创建 `~/.config/systemd/user/bjut-autologin.timer`：
+   ```ini
+   [Unit]
+   Description=Run BJUT Campus Network Auto-Login every 10 minutes
+
+   [Timer]
+   OnBootSec=30s
+   OnUnitActiveSec=10m
+   Persistent=true
+
+   [Install]
+   WantedBy=timers.target
+   ```
+
+3. 启用并启动定时器：
+   ```bash
+   systemctl --user daemon-reload
+   systemctl --user enable --now bjut-autologin.timer
+   systemctl --user list-timers bjut-autologin.timer
+   ```
+
+---
+
+## 四、技术细节说明
+
+### 1. 账号与有线/无线自动识别
+
+- 多账号库默认位于 `~/.config/bjut/accounts.json`（权限 `0600`），可通过 `BJUT_CONFIG_DIR` 覆盖。首次运行会自动迁移 `config.py` / `config.local.py` 中的配置。
+- 登录时默认开启 `network_type="auto"`：
+  - **macOS**：通过 `networksetup -listallhardwareports`、`ifconfig` 与路由表匹配持有 `v46ip` 的物理网卡。
+  - **Windows**：通过 `Get-NetIPAddress` + `Get-NetAdapter`（回退 `ipconfig`）匹配持有 `v46ip` 的非虚拟物理网卡（自动排除 WSL / Hyper-V / WireGuard / TUN 等虚拟网卡）。
+  - **Linux**：通过 `ip -4 -o addr`、`ip route` 与 `/sys/class/net/<iface>/wireless` 判断物理有线/无线接口。
+  - 当首选认证端口（有线 `:801` / 无线 `:802`）连接超时或不可达时，自动回退尝试另一端口。
+- 如需强制指定网络类型，可设置环境变量 `BJUT_NETWORK_TYPE=wired` 或 `BJUT_NETWORK_TYPE=wireless`，或使用 `bjut login -t wireless`。
+
+### 2. 额度数据来源与换算公式
+
+`bjut quota` 登录 `https://jfself.bjut.edu.cn`（Dr.COM 自助服务），抓取：
 - `/Self/dashboard` —— 已用流量、可用流量、账户余额、套餐信息
-- `/Self/service/consumeProtect` —— 本周期消费限额（999999 或 0 表示不限制）
+- `/Self/service/consumeProtect` —— 本周期消费限额（`999999` 或 `0` 表示不限制）
+- `/Self/dashboard/getOnlineList` —— 当前在线会话列表（IP、MAC、上下行流量、在线时长、终端类型），对比 `userGroup.ipMaxCount`（通常为 3 台）并在达到上限时告警。
 
-```
+```text
 真实可用额度 = 可用流量 + min(消费保护限额, 账户余额) / 单价
 单价 = userGroup.flowRate = 0.001 元/MB（即 0.1 分/MB）
-消费保护未设置时，透支上限就是账户余额
+（消费保护未设置时，可透支上限等于账户余额）
 ```
 
-套餐总量取自 `userGroup.flowStart`（MB），如 122880 MB = 120 GB。
+### 3. 代理绕过机制（重要）
 
-### 登录验证码
-自助系统登录页要求 4 位数字验证码。实现方式：
-- `captcha_ocr` —— Swift + macOS Vision 框架编译的本地 OCR（无外部依赖、无网络请求）
-- 源码 `captcha_ocr.swift`，重新编译：`swiftc -O captcha_ocr.swift -o captcha_ocr`
-- 识别错误会自动重试，最多 5 次
+校园网门户属于内网地址，认证与外网探活请求必须直连，已做三层保障：
 
-### 在线设备与多端登录上限
-数据来自 `GET /Self/dashboard/getOnlineList`（JSON 数组）。每项含上线时间、
-`useTime`（秒）、下行/上行字节数、IP、MAC、终端类型。
-
-- 上限来自 `userGroup.ipMaxCount`（当前账号为 **3**，即最多 3 台设备同时在线）。
-- 达到上限时 `quota` 与 `devices` 都会提示「⚠ 已达上限，新设备将无法登录」。
-- 本机 IP（通过连接网关探测）会标记 `⟵ 这台`。
-- 注意：`/Self/service/getMacList`（我的设备）是**已绑定 MAC 列表**，返回空，与在线状态无关，不要用它统计在线数。
-
-### 文件
-- `bjut.py` —— 统一入口（子命令分发）
-- `accounts.py` —— 多账号存储 `~/.config/bjut/accounts.json`
-- `quota.py` —— 登录 + 额度抓取 + 终端渲染
-- `captcha_ocr` / `captcha_ocr.swift` —— 验证码识别
-- `~/bin/bjut` —— 快捷命令包装（自动清代理）
-
-## 代理绕过（重要）
-校园网门户是内网地址，认证请求必须直连，不能走本机/系统代理。已做三层保证：
-
-1. `bjut_auto_login.py` 中 `self.session.trust_env = False` + `self.session.proxies = {}`
-   —— 忽略 `HTTP_PROXY/HTTPS_PROXY/ALL_PROXY` 以及 macOS 系统代理。
-2. `check_network_status()` 改用独立 session 直连探测，不再用模块级 `requests.get`。
-3. `run.sh` 在调用前 `unset` 所有代理变量并 `NO_PROXY=*`，兜底防止环境注入。
-
-验证方法（故意给一个死代理仍应成功）：
-```bash
-HTTP_PROXY=http://127.0.0.1:1 HTTPS_PROXY=http://127.0.0.1:1 \
-  "$HOME/Library/Application Support/bjut-autologin/.venv/bin/python" - <<'PY'
-from bjut_auto_login import BJUTAutoLogin
-a = BJUTAutoLogin('x','y','wired')
-print(a.check_network_status(), a.get_v46ip())
-PY
-```
+1. `BJUTAutoLogin` 与 `quota` 的 `requests.Session` 均设置 `trust_env = False` 与 `proxies = {}`，忽略环境变量代理与系统级代理。
+2. `check_network_status()` 使用独立直连 Session 请求 Captive Portal 探针，防止本地代理返回假阳性或劫持响应。
+3. `run.sh`、`run.ps1`、`bin/bjut`、`bin/bjut.cmd` 在启动前清空 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` 并注入 `NO_PROXY=*`。
