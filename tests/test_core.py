@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""核心逻辑单元测试（离线可运行，不依赖校园网环境）。"""
+
+import io
+import os
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+import accounts
+import bjut
+import bjut_auto_login_with_config
+from bjut_auto_login import BJUTAutoLogin
+import config
+import quota
+
+
+class TestBJUTAutoLogin(unittest.TestCase):
+    def test_enc_pwd_and_normalize(self):
+        client = BJUTAutoLogin("S202500001", "Abc123", network_type="wifi")
+        self.assertEqual(client.network_type, "wireless")
+        self.assertEqual(client.normalize_network_type("Ethernet"), "wired")
+        self.assertEqual(client.normalize_network_type("WLAN"), "wireless")
+        self.assertEqual(client.enc_pwd(""), "")
+        self.assertEqual(client.enc_pwd("x" * 513), "-1")
+        # '0' (0x30) ^ 22 (0x16) = 0x26
+        self.assertEqual(client.enc_pwd("0", key=22), "26")
+
+    def test_build_login_request_wired_and_wireless(self):
+        client = BJUTAutoLogin("S202500001", "secret", network_type="wired")
+        url_w, params_w, headers_w = client.build_login_request("10.19.1.2", "wired")
+        self.assertIn(":801/eportal/portal/login", url_w)
+        self.assertEqual(headers_w["Host"], "lgn.bjut.edu.cn:801")
+        self.assertTrue(dict(params_w)["wlan_user_mac"])
+
+        url_wl, params_wl, headers_wl = client.build_login_request("10.19.1.2", "wireless")
+        self.assertIn(":802/eportal/portal/login", url_wl)
+        self.assertEqual(headers_wl["Host"], "lgn.bjut.edu.cn:802")
+        self.assertEqual(dict(params_wl)["wlan_user_mac"], "")
+
+    def test_classify_hardware_port(self):
+        classify = BJUTAutoLogin._classify_hardware_port
+        self.assertEqual(classify("Wi-Fi"), "wireless")
+        self.assertEqual(classify("Native 802.11 Intel(R) Wi-Fi 6 AX201"), "wireless")
+        self.assertEqual(classify("无线局域网适配器 WLAN"), "wireless")
+        self.assertEqual(classify("802.3 Realtek PCIe GbE Family Controller"), "wired")
+        self.assertEqual(classify("以太网适配器 以太网"), "wired")
+        self.assertIsNone(classify("vEthernet (WSL)"))
+        self.assertIsNone(classify("WireGuard Tunnel"))
+        self.assertIsNone(classify("Wintun Userspace Tunnel"))
+        self.assertIsNone(classify("tun0"))
+        self.assertIsNone(classify("Thunderbolt Bridge"))
+        self.assertEqual(classify("Realtek Fortune Ethernet"), "wired")
+
+    def test_windows_ipconfig_fallback_ip_boundary(self):
+        client = BJUTAutoLogin("S202500001", "secret", network_type="auto", fallback_network_type="wired")
+        fake_ipconfig = (
+            "以太网适配器 以太网:\r\n"
+            "   IPv4 地址 . . . . . . . . . . . . : 10.19.5.25\r\n"
+            "无线局域网适配器 WLAN:\r\n"
+            "   IPv4 地址 . . . . . . . . . . . . : 10.19.5.2\r\n"
+        ).encode("gbk")
+        with mock.patch("subprocess.check_output", side_effect=[OSError("no pwsh"), fake_ipconfig]):
+            kind, detail = client._windows_detect_network_type(v46ip="10.19.5.2")
+        self.assertEqual(kind, "wireless")
+        self.assertIn("WLAN", detail)
+
+    def test_auto_login_force_and_fallback(self):
+        client = BJUTAutoLogin("S202500001", "secret", network_type="auto", fallback_network_type="wired")
+        with mock.patch.object(client, "check_network_status", return_value=True), \
+             mock.patch.object(client, "login") as mock_login, \
+             redirect_stdout(io.StringIO()):
+            self.assertTrue(client.auto_login(force=False))
+            mock_login.assert_not_called()
+
+        with mock.patch.object(client, "check_network_status", return_value=True), \
+             mock.patch.object(client, "login", return_value=True) as mock_login, \
+             mock.patch("time.sleep"), \
+             redirect_stdout(io.StringIO()):
+            self.assertTrue(client.auto_login(force=True))
+            mock_login.assert_called_once()
+
+        # Wired connection error should auto-fallback to wireless
+        with mock.patch.object(client, "detect_network_type", return_value=("wired", "mock")), \
+             mock.patch.object(client, "_send_login_request", side_effect=[(False, True), (True, False)]) as mock_send, \
+             redirect_stdout(io.StringIO()):
+            self.assertTrue(client.login(v46ip="10.19.1.2"))
+            self.assertEqual(mock_send.call_count, 2)
+            self.assertEqual(client.network_type, "wireless")
+
+
+class TestAccountsAndCLI(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.orig_dir = accounts.CONFIG_DIR
+        self.orig_file = accounts.ACCOUNTS_FILE
+        accounts.CONFIG_DIR = self.tmpdir.name
+        accounts.ACCOUNTS_FILE = os.path.join(self.tmpdir.name, "accounts.json")
+        self._migrate_patcher = mock.patch.object(
+            accounts, "_migrate_from_config", return_value={"default": None, "accounts": []}
+        )
+        self._migrate_patcher.start()
+
+    def tearDown(self):
+        self._migrate_patcher.stop()
+        accounts.CONFIG_DIR = self.orig_dir
+        accounts.ACCOUNTS_FILE = self.orig_file
+        self.tmpdir.cleanup()
+
+    def test_accounts_crud_and_null_default_safety(self):
+        self.assertTrue(accounts.add("S202500001", "pw1", "wired", "主号"))
+        self.assertFalse(accounts.add("s202500001", "pw2", "wireless", ""))
+        acc = accounts.resolve("主号")
+        self.assertIsNotNone(acc)
+        self.assertEqual(acc["password"], "pw2")
+        self.assertEqual(acc["network_type"], "wireless")
+
+        # Explicitly set default to None and verify remove() & bjut info do not crash
+        data = accounts.load()
+        data["default"] = None
+        accounts.save(data)
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = bjut.main(["info", "S202500001"])
+        self.assertEqual(rc, 0)
+        self.assertIn("默认: 否", buf.getvalue())
+
+        self.assertTrue(accounts.remove("S202500001"))
+        self.assertIsNone(accounts.default_account())
+
+    def test_non_interactive_missing_account_exits_cleanly(self):
+        with mock.patch.dict(os.environ, {"BJUT_USERNAME": "", "BJUT_PASSWORD": ""}, clear=False), \
+             mock.patch.dict(config.BJUT_CONFIG, {"username": "", "password": ""}, clear=False), \
+             redirect_stdout(io.StringIO()):
+            rc = bjut_auto_login_with_config.main(["--non-interactive"])
+        self.assertEqual(rc, 1)
+
+
+class TestQuotaParsing(unittest.TestCase):
+    def test_dashboard_and_protect_parsing(self):
+        dash_html = """
+        <dt>2048 <small class="unit">MB</small></dt><dd>已用流量</dd>
+        <dt>10240 <small class="unit">MB</small></dt><dd>可用流量</dd>
+        <dt>0</dt><dd>消费保护</dd>
+        <dt>15.50</dt><dd>账户余额</dd>
+        <script>
+        (function (user) { window.user = user || {}; })({"userRealName":"张三","userGroup":{"flowRate":0.001,"flowStart":12288,"userGroupName":"本科生套餐","ipMaxCount":3}});
+        </script>
+        """
+        vals = quota._parse_dashboard(dash_html)
+        self.assertEqual(vals["used_mb"], 2048.0)
+        self.assertEqual(vals["left_mb"], 10240.0)
+        self.assertEqual(vals["balance_yuan"], 15.5)
+
+        u = quota._parse_user_json(dash_html)
+        self.assertEqual(u["userGroup"]["ipMaxCount"], 3)
+
+        p_html_unlim = '本周期消费限额：<p class="form-control-static">999999</p>本周期累计消费：<p class="form-control-static">1.25</p>'
+        lim, used = quota._parse_protect(p_html_unlim)
+        self.assertIsNone(lim)
+        self.assertEqual(used, 1.25)
+
+        table = quota.render({
+            "username": "S202500001",
+            "alias": "主号",
+            "name": "张三",
+            "plan": "本科生套餐",
+            "total_mb": 12288,
+            "used_mb": 2048,
+            "left_mb": 10240,
+            "balance_yuan": 15.5,
+            "protect_yuan": 0.0,
+            "protect_limit": None,
+            "cycle_used_yuan": 0.0,
+            "rate_yuan_per_mb": 0.001,
+            "over_spend_yuan": 15.5,
+            "over_extra_mb": 15500.0,
+            "real_mb": 25740.0,
+            "used_ratio": 2048 / 12288,
+            "online": [],
+            "online_count": 0,
+            "max_devices": 3,
+        })
+        self.assertIn("S202500001", table)
+        self.assertIn("本科生套餐", table)
+
+
+if __name__ == "__main__":
+    unittest.main()
