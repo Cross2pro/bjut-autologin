@@ -2,12 +2,14 @@
 config.local.py
 accounts.json
 *.local.py
+!config.local.py.example
 
 # ---- 运行时产物 ----
 *.log
 *.lock
-.run.lock
+.run.lock/
 __pycache__/
+.pytest_cache/
 *.py[cod]
 *.egg-info/
 

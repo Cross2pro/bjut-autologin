@@ -4,6 +4,8 @@
 北京工业大学校园网自动连接工具
 """
 
+import locale
+import os
 import requests
 import re
 import json
@@ -11,6 +13,19 @@ import sys
 import time
 import subprocess
 from urllib.parse import quote
+
+
+def ensure_utf8_stdio():
+    """Windows 默认控制台编码可能为 GBK，输出 emoji/制表符前切为 UTF-8。"""
+    if sys.platform != 'win32':
+        return
+    for stream_name in ('stdout', 'stderr'):
+        stream = getattr(sys, stream_name, None)
+        if stream is not None and hasattr(stream, 'reconfigure'):
+            try:
+                stream.reconfigure(encoding='utf-8', errors='replace')
+            except Exception:
+                pass
 
 class BJUTAutoLogin:
     def __init__(self, username, password, network_type='auto', fallback_network_type='wired'):
@@ -57,11 +72,21 @@ class BJUTAutoLogin:
     @staticmethod
     def _classify_hardware_port(port_name):
         low = port_name.lower()
-        if 'wi-fi' in low or 'wifi' in low or 'airport' in low or 'wireless' in low:
+        if any(v in low for v in ('vethernet', 'hyper-v', 'vmware', 'virtualbox',
+                                  'loopback', 'wintun', 'wireguard', 'tap-', 'tunnel', 'utun',
+                                  'tailscale', 'zerotier', 'clash', 'mihomo', 'sing-box')):
+            return None
+        if re.search(r'(?:^|[^a-z0-9])tun\d*(?:[^a-z0-9]|$)', low):
+            return None
+        if ('wi-fi' in low or 'wifi' in low or 'airport' in low
+                or 'wireless' in low or '802.11' in low or 'wlan' in low
+                or '无线' in low):
             return 'wireless'
         if 'bridge' in low:
             return None
-        if 'ethernet' in low or 'lan' in low or 'usb' in low or 'thunderbolt' in low:
+        if ('ethernet' in low or 'lan' in low or 'usb' in low
+                or 'thunderbolt' in low or '802.3' in low
+                or 'gbe' in low or 'realtek pcie' in low or '以太网' in low):
             return 'wired'
         return None
 
@@ -132,13 +157,132 @@ class BJUTAutoLogin:
         except Exception:
             return None
 
+    def _windows_detect_network_type(self, v46ip=None):
+        """Windows 下按网卡 IP / 物理介质类型识别有线或无线。"""
+        ps_script = (
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            "$ips = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | "
+            "Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' }; "
+            "$out = foreach ($ip in $ips) { "
+            "$ad = Get-NetAdapter -InterfaceIndex $ip.InterfaceIndex -ErrorAction SilentlyContinue; "
+            "if ($ad -and $ad.Status -eq 'Up' -and -not $ad.Virtual) { "
+            "[PSCustomObject]@{ IP=$ip.IPAddress; Name=$ad.Name; Desc=$ad.InterfaceDescription; Media=[string]$ad.PhysicalMediaType } "
+            "} }; "
+            "$out | ConvertTo-Json -Compress"
+        )
+        try:
+            creationflags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+            raw = subprocess.check_output(
+                ['powershell', '-NoProfile', '-NonInteractive', '-Command', ps_script],
+                text=True, encoding='utf-8', errors='replace',
+                stderr=subprocess.DEVNULL, timeout=6, creationflags=creationflags
+            ).strip()
+            if raw:
+                items = json.loads(raw)
+                if isinstance(items, dict):
+                    items = [items]
+                # 1) 优先匹配持有 v46ip 的物理网卡
+                if v46ip:
+                    for item in items:
+                        if item.get('IP') == v46ip:
+                            label = f"{item.get('Media', '')} {item.get('Name', '')} {item.get('Desc', '')}".strip()
+                            kind = self._classify_hardware_port(label)
+                            if kind:
+                                return kind, f"{item.get('Name')} ({item.get('Desc')}, IP={v46ip})"
+                # 2) 回退到当前处于 Up 状态的物理网卡
+                for item in items:
+                    label = f"{item.get('Media', '')} {item.get('Name', '')} {item.get('Desc', '')}".strip()
+                    kind = self._classify_hardware_port(label)
+                    if kind:
+                        return kind, f"{item.get('Name')} ({item.get('Desc')})"
+        except Exception:
+            pass
+
+        # 3) 兜底解析 ipconfig 输出
+        try:
+            creationflags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+            raw_bytes = subprocess.check_output(
+                ['ipconfig'], stderr=subprocess.DEVNULL, timeout=4, creationflags=creationflags
+            )
+            out = None
+            for enc in ('utf-8', locale.getpreferredencoding(False) or 'gbk', 'gbk'):
+                try:
+                    out = raw_bytes.decode(enc)
+                    break
+                except UnicodeDecodeError:
+                    continue
+            if out is None:
+                out = raw_bytes.decode('gbk', errors='ignore')
+            ip_pat = re.compile(rf'(?<!\d){re.escape(v46ip)}(?!\d)') if v46ip else None
+            cur_header = None
+            for line in out.splitlines():
+                if line and not line[0].isspace() and line.rstrip().endswith(':'):
+                    cur_header = line.strip().rstrip(':')
+                elif cur_header and ip_pat and ip_pat.search(line):
+                    kind = self._classify_hardware_port(cur_header)
+                    if kind:
+                        return kind, f"{cur_header} (IP={v46ip})"
+        except Exception:
+            pass
+
+        return self.fallback_network_type, f"Windows 未识别物理网卡，使用回退配置({self.fallback_network_type})"
+
+    def _linux_detect_network_type(self, v46ip=None):
+        """Linux 下通过 ip 命令与 /sys/class/net 判断有线或无线。"""
+        candidates = []
+        if v46ip:
+            try:
+                out = subprocess.check_output(
+                    ['ip', '-4', '-o', 'addr', 'show'],
+                    text=True, stderr=subprocess.DEVNULL, timeout=3
+                )
+                for line in out.splitlines():
+                    parts = line.split()
+                    if len(parts) >= 4 and parts[3].split('/')[0] == v46ip:
+                        candidates.append((parts[1], f"IP={v46ip}"))
+            except Exception:
+                pass
+
+        for target in ('10.21.221.98', '114.114.114.114'):
+            try:
+                out = subprocess.check_output(
+                    ['ip', '-4', 'route', 'get', target],
+                    text=True, stderr=subprocess.DEVNULL, timeout=3
+                )
+                m = re.search(r'\bdev\s+(\S+)', out)
+                if m:
+                    candidates.append((m.group(1), 'route'))
+            except Exception:
+                pass
+
+        seen = set()
+        for dev, reason in candidates:
+            if not dev or dev in seen or dev == 'lo':
+                continue
+            seen.add(dev)
+            if any(dev.startswith(p) for p in ('tun', 'tap', 'docker', 'veth', 'br-', 'virbr', 'wg', 'tailscale')):
+                continue
+            sys_net = f"/sys/class/net/{dev}"
+            if (os.path.isdir(f"{sys_net}/wireless")
+                    or os.path.isdir(f"{sys_net}/phy80211")
+                    or dev.startswith('wl')):
+                return 'wireless', f"{dev} ({reason})"
+            if os.path.exists(f"{sys_net}/device") or dev.startswith(('en', 'eth')):
+                return 'wired', f"{dev} ({reason})"
+
+        return self.fallback_network_type, f"Linux 未识别物理网卡，使用回退配置({self.fallback_network_type})"
+
     def detect_network_type(self, v46ip=None):
         """
-        自动判断当前走有线还是无线（macOS 优先按 v46ip 对应网卡，其次路由/主接口）。
+        自动判断当前走有线还是无线（跨平台：macOS / Windows / Linux）。
         :return: (network_type, detail_str)
         """
+        if sys.platform == 'win32':
+            return self._windows_detect_network_type(v46ip=v46ip)
+        if sys.platform.startswith('linux'):
+            return self._linux_detect_network_type(v46ip=v46ip)
         if sys.platform != 'darwin':
-            return self.fallback_network_type, f"非 macOS，使用回退配置({self.fallback_network_type})"
+            return self.fallback_network_type, f"未知平台({sys.platform})，使用回退配置({self.fallback_network_type})"
 
         ports = self._macos_hardware_ports()
         if not ports:
@@ -379,24 +523,29 @@ class BJUTAutoLogin:
         关闭 macOS 强制门户自动弹出的登录窗口(Captive Network Assistant)。
         该窗口会抢占认证流程，导致脚本无法正常登录，因此登录前后主动关掉它。
         """
+        if sys.platform != 'darwin':
+            return
         try:
             subprocess.run(['/usr/bin/pkill', '-f', 'Captive Network Assistant'],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
         except Exception:
             pass
 
-    def auto_login(self):
+    def auto_login(self, force=False):
         """
         自动登录主函数
+        :param force: 为 True 时跳过联网检测，直接执行登录
         """
-        print("🔍 检查网络状态...")
-
         # 先关掉可能弹出的强制门户登录窗口，避免它抢占认证流程
         self.close_captive_window()
 
-        if self.check_network_status():
-            print("✅ 网络已连接，无需登录")
-            return True
+        if not force:
+            print("🔍 检查网络状态...")
+            if self.check_network_status():
+                print("✅ 网络已连接，无需登录")
+                return True
+        else:
+            print("⚡ 已启用强制重连，跳过外网探测...")
 
         print("🔐 开始自动登录校园网...")
 
@@ -423,6 +572,7 @@ def main():
     """
     主函数
     """
+    ensure_utf8_stdio()
     print("=" * 50)
     print("    北京工业大学校园网自动连接工具")
     print("=" * 50)
