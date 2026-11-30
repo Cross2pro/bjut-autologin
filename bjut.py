@@ -4,12 +4,15 @@
 北工大校园网统一管理入口
 
 用法:
-  bjut quota [账号]          查询额度（默认账号）
+  bjut login [-f] [账号]     检测网络并在断网时自动登录（-f 强制重连）
+  bjut status                查看当前联网状态与识别到的网卡类型
+  bjut quota [账号]          查询额度（含在线设备）
+  bjut devices [账号]        查看在线设备
   bjut list                  查看账号列表
   bjut add [账号]            添加账号（不带参数则交互输入）
   bjut rm <账号>             删除账号
   bjut use <账号>            设为默认账号
-  bjut info <账号>           查看账号详情
+  bjut info [账号]           查看账号详情
   bjut whoami                当前默认账号
 """
 
@@ -17,6 +20,8 @@ import getpass
 import sys
 
 import accounts
+import bjut_auto_login_with_config
+from bjut_auto_login import BJUTAutoLogin, ensure_utf8_stdio
 import quota
 
 
@@ -98,7 +103,8 @@ def cmd_add(args):
     if not alias and not args:
         alias = input("别名（可留空）: ").strip()
 
-    net = "wired"  # 校园网默认有线；保留字段便于扩展
+    net_arg = args[3].strip().lower() if len(args) > 3 else ""
+    net = "wireless" if net_arg in ("wireless", "wifi", "wlan") else "wired"
     added = accounts.add(username, password, network_type=net, alias=alias)
     print(("✔ 已添加账号 %s" if added else "✔ 已更新账号 %s") % username)
     if added and len(data["accounts"]) == 0:
@@ -139,9 +145,31 @@ def cmd_info(args):
     print("密码: %s" % ("*" * len(acc.get("password", "")) if acc.get("password") else "-"))
     print("网络: %s" % acc.get("network_type", "-"))
     print("添加: %s" % acc.get("added", "-"))
-    d = accounts.load().get("default", "")
+    d = accounts.load().get("default") or ""
     print("默认: %s" % ("是" if d.lower() == acc["username"].lower() else "否"))
     return 0
+
+
+def cmd_login(args):
+    """检测联网状态并在需要时登录校园网。"""
+    return bjut_auto_login_with_config.main(args)
+
+
+def cmd_status(args):
+    """查看当前网络连通状态、校园网门户 IP 与网卡识别结果。"""
+    client = BJUTAutoLogin("", "", network_type="auto")
+    online = client.check_network_status()
+    print("外网状态: %s" % ("✔ 已连接互联网" if online else "✘ 未联网 / 待认证"))
+    v46ip = client.get_v46ip()
+    detected, detail = client.detect_network_type(v46ip=v46ip)
+    print("识别类型: %s (%s)" % ("有线网 (wired)" if detected == "wired" else "无线网 (wireless)", detail))
+    acc = accounts.default_account()
+    if acc:
+        alias_txt = f" ({acc['alias']})" if acc.get("alias") else ""
+        print(f"默认账号: {acc['username']}{alias_txt}")
+    else:
+        print("默认账号: 未设置（运行 bjut add 添加）")
+    return 0 if online else 1
 
 
 def cmd_whoami(args):
@@ -218,10 +246,12 @@ def cmd_devices(args):
 
 
 COMMANDS = {
+    "login": (cmd_login, "探测网络并自动登录 [-f|--force] [账号]"),
+    "status": (cmd_status, "查看当前网络与门户识别状态"),
     "quota": (cmd_quota, "查询额度（含在线设备）[账号]"),
     "devices": (cmd_devices, "查看在线设备 [账号]"),
     "list": (cmd_list, "查看账号列表"),
-    "add": (cmd_add, "添加账号 [账号] [密码] [别名]"),
+    "add": (cmd_add, "添加账号 [账号] [密码] [别名] [wired|wireless]"),
     "rm": (cmd_rm, "删除账号 <账号>"),
     "use": (cmd_use, "设为默认账号 <账号>"),
     "info": (cmd_info, "查看账号详情 [账号]"),
@@ -238,12 +268,15 @@ def help_text():
         print("  %-8s %s" % (name, desc))
     print()
     print("示例:")
+    print("  bjut login              检测网络并在断网时登录")
+    print("  bjut login -f           跳过检测强制重新登录")
     print("  bjut quota              查询默认账号额度")
     print("  bjut quota S202500000   查询指定账号")
     print("  bjut add S202500000     添加账号")
 
 
 def main(argv):
+    ensure_utf8_stdio()
     if not argv or argv[0] in ("-h", "--help", "help"):
         help_text()
         return 0

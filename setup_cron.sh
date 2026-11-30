@@ -1,56 +1,44 @@
 #!/bin/bash
-
-# 校园网自动登录CRON设置脚本
-# 此脚本用于设置定时任务和开机自启动
+# 校园网自动登录 CRON 设置脚本（Linux / Unix）
+# 调用 run.sh 执行探测与自动重连，自带代理清理与防并发锁。
 
 set -e
 
-# 获取脚本所在目录的绝对路径
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-MAIN_SCRIPT="$SCRIPT_DIR/main.py"
-PYTHON_PATH="$(which python3)"
+RUN_SCRIPT="$SCRIPT_DIR/run.sh"
+PY="$SCRIPT_DIR/.venv/bin/python"
+[ -x "$PY" ] || PY="$SCRIPT_DIR/venv/bin/python"
+[ -x "$PY" ] || PY="$(command -v python3 || command -v python || true)"
 
-# 颜色定义
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
-NC='\033[0m' # No Color
+NC='\033[0m'
 
-# 打印带颜色的消息
-print_info() {
-    echo -e "${GREEN}[INFO]${NC} $1"
-}
+print_info()    { echo -e "${GREEN}[INFO]${NC} $1"; }
+print_warning() { echo -e "${YELLOW}[WARNING]${NC} $1"; }
+print_error()   { echo -e "${RED}[ERROR]${NC} $1"; }
 
-print_warning() {
-    echo -e "${YELLOW}[WARNING]${NC} $1"
-}
-
-print_error() {
-    echo -e "${RED}[ERROR]${NC} $1"
-}
-
-# 检查Python脚本是否存在
 check_script() {
-    if [ ! -f "$MAIN_SCRIPT" ]; then
-        print_error "找不到主脚本文件: $MAIN_SCRIPT"
+    if [ ! -f "$RUN_SCRIPT" ]; then
+        print_error "找不到运行脚本: $RUN_SCRIPT"
         exit 1
     fi
-    
-    if [ ! -f "$SCRIPT_DIR/config.py" ]; then
-        print_error "找不到配置文件: $SCRIPT_DIR/config.py"
-        print_warning "请先配置config.py文件中的用户名和密码"
+    chmod +x "$RUN_SCRIPT" 2>/dev/null || true
+    if [ -z "$PY" ]; then
+        print_error "未找到 Python3，请先安装 Python 3.8+ 及 requests"
         exit 1
     fi
-    
-    print_info "脚本文件检查通过"
+    print_info "脚本与 Python 环境检查通过 ($PY)"
 }
 
-# 检查配置文件
 check_config() {
-    if grep -q "username.*:.*''" "$SCRIPT_DIR/config.py" || grep -q "password.*:.*''" "$SCRIPT_DIR/config.py"; then
-        print_warning "检测到配置文件中用户名或密码为空"
-        print_warning "请编辑 $SCRIPT_DIR/config.py 文件，填写正确的用户名和密码"
-        read -p "是否继续设置CRON任务？(y/N): " -n 1 -r
+    local has_acc
+    has_acc="$("$PY" -c "import sys; sys.path.insert(0, sys.argv[1]); from bjut_auto_login_with_config import resolve_account; u, p, _, _ = resolve_account(); print('1' if (u and p) else '0')" "$SCRIPT_DIR" 2>/dev/null || echo "0")"
+    if [ "$has_acc" != "1" ]; then
+        print_warning "尚未检测到已配置的校园网账号"
+        print_warning "建议先运行: $PY $SCRIPT_DIR/bjut.py add"
+        read -p "是否仍继续设置 CRON 任务？(y/N): " -n 1 -r
         echo
         if [[ ! $REPLY =~ ^[Yy]$ ]]; then
             print_info "已取消设置"
@@ -59,146 +47,85 @@ check_config() {
     fi
 }
 
-# 设置CRON任务
 setup_cron() {
-    print_info "开始设置CRON任务..."
-    
-    # 备份当前的crontab
-    crontab -l > /tmp/crontab_backup_$(date +%Y%m%d_%H%M%S) 2>/dev/null || true
-    
-    # 获取当前的crontab内容
-    CURRENT_CRON=$(crontab -l 2>/dev/null || echo "")
-    
-    # 检查是否已经存在相同的任务
-    if echo "$CURRENT_CRON" | grep -q "$MAIN_SCRIPT"; then
-        print_warning "检测到已存在的自动登录任务"
-        read -p "是否要替换现有任务？(y/N): " -n 1 -r
+    print_info "开始设置 CRON 定时任务..."
+    crontab -l > "/tmp/crontab_backup_$(date +%Y%m%d_%H%M%S)" 2>/dev/null || true
+    CURRENT_CRON="$(crontab -l 2>/dev/null || true)"
+
+    if printf '%s\n' "$CURRENT_CRON" | grep -Fq "$SCRIPT_DIR"; then
+        print_warning "检测到已存在的校园网自动登录任务"
+        read -p "是否替换现有任务？(y/N): " -n 1 -r
         echo
         if [[ $REPLY =~ ^[Yy]$ ]]; then
-            # 删除现有的相关任务
-            CURRENT_CRON=$(echo "$CURRENT_CRON" | grep -v "$MAIN_SCRIPT")
+            CURRENT_CRON="$(printf '%s\n' "$CURRENT_CRON" | grep -Fv "$SCRIPT_DIR" | grep -Fv "校园网自动登录" || true)"
         else
             print_info "保留现有任务，退出设置"
             return 0
         fi
     fi
-    
-    # 创建新的cron任务
-    NEW_CRON="$CURRENT_CRON
-# 校园网自动登录任务 - 每5分钟检查一次
-*/5 * * * * $PYTHON_PATH $MAIN_SCRIPT >> /tmp/autologin_cron.log 2>&1
 
-# 开机自动执行一次校园网登录
-@reboot sleep 30 && $PYTHON_PATH $MAIN_SCRIPT >> /tmp/autologin_boot.log 2>&1"
-    
-    # 应用新的crontab
-    echo "$NEW_CRON" | crontab -
-    
-    if [ $? -eq 0 ]; then
-        print_info "CRON任务设置成功！"
-        print_info "任务详情："
-        print_info "  - 每5分钟自动检查并登录校园网"
-        print_info "  - 开机后30秒自动执行一次登录"
-        print_info "  - 日志文件: /tmp/autologin_cron.log 和 /tmp/autologin_boot.log"
+    CRON_BLOCK="# 校园网自动登录任务 - 每 5 分钟检查一次
+*/5 * * * * /bin/bash \"$RUN_SCRIPT\" -q
+# 开机后 30 秒自动执行一次校园网登录
+@reboot sleep 30 && /bin/bash \"$RUN_SCRIPT\" -q"
+
+    if [ -n "$(printf '%s' "$CURRENT_CRON" | tr -d '[:space:]')" ]; then
+        NEW_CRON="$(printf '%s\n' "$CURRENT_CRON" | sed '/^[[:space:]]*$/N;/^\n$/D')
+$CRON_BLOCK"
     else
-        print_error "CRON任务设置失败！"
-        exit 1
+        NEW_CRON="$CRON_BLOCK"
     fi
+
+    printf '%s\n' "$NEW_CRON" | crontab -
+    print_info "CRON 任务设置成功！"
+    print_info "  - 每 5 分钟自动检测并在断网时重连"
+    print_info "  - 开机 30 秒后自动检测登录"
+    print_info "  - 运行日志: $SCRIPT_DIR/launchd.log"
 }
 
-# 显示当前CRON任务
 show_cron() {
-    print_info "当前的CRON任务："
-    crontab -l 2>/dev/null || print_warning "没有找到CRON任务"
+    print_info "当前的 CRON 任务："
+    crontab -l 2>/dev/null || print_warning "没有找到 CRON 任务"
 }
 
-# 删除CRON任务
 remove_cron() {
-    print_info "开始删除校园网自动登录CRON任务..."
-    
-    CURRENT_CRON=$(crontab -l 2>/dev/null || echo "")
-    
-    if echo "$CURRENT_CRON" | grep -q "$MAIN_SCRIPT"; then
-        # 删除相关任务
-        NEW_CRON=$(echo "$CURRENT_CRON" | grep -v "$MAIN_SCRIPT" | grep -v "校园网自动登录")
-        echo "$NEW_CRON" | crontab -
-        print_info "CRON任务删除成功！"
+    print_info "开始删除校园网自动登录 CRON 任务..."
+    CURRENT_CRON="$(crontab -l 2>/dev/null || true)"
+    if printf '%s\n' "$CURRENT_CRON" | grep -Fq "$SCRIPT_DIR"; then
+        NEW_CRON="$(printf '%s\n' "$CURRENT_CRON" | grep -Fv "$SCRIPT_DIR" | grep -Fv "校园网自动登录" || true)"
+        if [ -n "$(printf '%s' "$NEW_CRON" | tr -d '[:space:]')" ]; then
+            printf '%s\n' "$NEW_CRON" | crontab -
+        else
+            crontab -r 2>/dev/null || printf '' | crontab -
+        fi
+        print_info "CRON 任务删除成功！"
     else
-        print_warning "没有找到相关的CRON任务"
+        print_warning "没有找到相关的 CRON 任务"
     fi
 }
 
-# 测试脚本
 test_script() {
-    print_info "开始测试校园网登录脚本..."
-    
-    if [ ! -x "$PYTHON_PATH" ]; then
-        print_error "Python3未找到或不可执行"
-        exit 1
-    fi
-    
-    print_info "执行登录脚本..."
-    $PYTHON_PATH "$MAIN_SCRIPT"
-    
-    if [ $? -eq 0 ]; then
-        print_info "脚本执行完成"
-    else
-        print_error "脚本执行失败，请检查配置和网络连接"
-    fi
+    print_info "开始测试校园网自动登录脚本..."
+    /bin/bash "$RUN_SCRIPT"
 }
 
-# 显示帮助信息
 show_help() {
-    echo "校园网自动登录CRON设置脚本"
+    echo "校园网自动登录 CRON 设置脚本"
     echo ""
-    echo "用法: $0 [选项]"
+    echo "用法: $0 [setup|show|remove|test|help]"
     echo ""
-    echo "选项:"
-    echo "  setup     设置CRON任务（默认）"
-    echo "  show      显示当前CRON任务"
-    echo "  remove    删除CRON任务"
-    echo "  test      测试登录脚本"
+    echo "  setup     设置 CRON 定时任务（默认）"
+    echo "  show      显示当前 CRON 任务"
+    echo "  remove    删除 CRON 任务"
+    echo "  test      立即测试一次登录流程"
     echo "  help      显示此帮助信息"
-    echo ""
-    echo "示例:"
-    echo "  $0 setup    # 设置自动登录任务"
-    echo "  $0 test     # 测试登录功能"
-    echo "  $0 remove   # 删除自动登录任务"
 }
 
-# 主函数
-main() {
-    case "${1:-setup}" in
-        "setup")
-            check_script
-            check_config
-            setup_cron
-            ;;
-        "show")
-            show_cron
-            ;;
-        "remove")
-            remove_cron
-            ;;
-        "test")
-            check_script
-            test_script
-            ;;
-        "help")
-            show_help
-            ;;
-        *)
-            print_error "未知选项: $1"
-            show_help
-            exit 1
-            ;;
-    esac
-}
-
-# 检查是否以root权限运行（某些系统可能需要）
-if [ "$EUID" -eq 0 ]; then
-    print_warning "检测到以root权限运行，请确认这是您想要的"
-fi
-
-# 执行主函数
-main "$@"
+case "${1:-setup}" in
+    setup)  check_script; check_config; setup_cron ;;
+    show)   show_cron ;;
+    remove) remove_cron ;;
+    test)   check_script; test_script ;;
+    help|-h|--help) show_help ;;
+    *) print_error "未知选项: $1"; show_help; exit 1 ;;
+esac

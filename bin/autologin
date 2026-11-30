@@ -10,8 +10,18 @@
 #   ln -sf "$PWD/bin/autologin" ~/bin/autologin
 set -u
 
-# 允许通过环境变量覆盖脚本目录；默认取本脚本所在仓库的上一级
-SELF="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+resolve_source() {
+    local src="$1"
+    while [ -h "$src" ]; do
+        local dir
+        dir="$(cd -P "$(dirname "$src")" && pwd)"
+        src="$(readlink "$src")"
+        [[ "$src" != /* ]] && src="$dir/$src"
+    done
+    cd -P "$(dirname "$src")" && pwd
+}
+
+SELF="$(resolve_source "${BASH_SOURCE[0]}")"
 
 if [ -f "$SELF/run.sh" ]; then
     ROOT="$SELF"

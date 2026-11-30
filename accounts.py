@@ -14,14 +14,13 @@
 }
 """
 
-import base64
 import json
 import os
 import stat
 import sys
 from datetime import datetime
 
-CONFIG_DIR = os.path.expanduser("~/.config/bjut")
+CONFIG_DIR = os.environ.get("BJUT_CONFIG_DIR") or os.path.expanduser("~/.config/bjut")
 ACCOUNTS_FILE = os.path.join(CONFIG_DIR, "accounts.json")
 
 
@@ -120,7 +119,7 @@ def remove(username: str) -> bool:
                         if a["username"].lower() != username.lower()]
     if len(data["accounts"]) == before:
         return False
-    if data.get("default", "").lower() == username.lower():
+    if (data.get("default") or "").lower() == username.lower():
         data["default"] = data["accounts"][0]["username"] if data["accounts"] else None
     save(data)
     return True

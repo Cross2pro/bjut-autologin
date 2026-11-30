@@ -2,6 +2,7 @@
 # 北工大校园网工具入口
 #
 # 用法:
+#   bjut login       检测网络并自动登录
 #   bjut quota       查询额度（含在线设备）
 #   bjut devices     查看在线设备
 #   bjut list        账号列表
@@ -11,7 +12,18 @@
 #   ln -sf "$PWD/bin/bjut" ~/bin/bjut
 set -u
 
-SELF="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+resolve_source() {
+    local src="$1"
+    while [ -h "$src" ]; do
+        local dir
+        dir="$(cd -P "$(dirname "$src")" && pwd)"
+        src="$(readlink "$src")"
+        [[ "$src" != /* ]] && src="$dir/$src"
+    done
+    cd -P "$(dirname "$src")" && pwd
+}
+
+SELF="$(resolve_source "${BASH_SOURCE[0]}")"
 
 if [ -f "$SELF/bjut.py" ]; then
     ROOT="$SELF"
@@ -23,7 +35,8 @@ else
 fi
 
 PY="$ROOT/.venv/bin/python"
-[ -x "$PY" ] || PY="$(command -v python3)"
+[ -x "$PY" ] || PY="$ROOT/venv/bin/python"
+[ -x "$PY" ] || PY="$(command -v python3 || command -v python)"
 
 # 查询必须直连校园网，清掉所有代理变量
 unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy \
