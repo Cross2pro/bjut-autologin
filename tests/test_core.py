@@ -34,16 +34,29 @@ class TestBJUTAutoLogin(unittest.TestCase):
         self.assertEqual(client.enc_pwd("0", key=22), "26")
 
     def test_build_login_request_wired_and_wireless(self):
-        client = BJUTAutoLogin("S202500001", "secret", network_type="wired")
+        client = BJUTAutoLogin("S202500001", "secret@1", network_type="wired")
         url_w, params_w, headers_w = client.build_login_request("10.19.1.2", "wired")
         self.assertIn(":801/eportal/portal/login", url_w)
         self.assertEqual(headers_w["Host"], "lgn.bjut.edu.cn:801")
         self.assertTrue(dict(params_w)["wlan_user_mac"])
 
-        url_wl, params_wl, headers_wl = client.build_login_request("10.19.1.2", "wireless")
-        self.assertIn(":802/eportal/portal/login", url_wl)
-        self.assertEqual(headers_wl["Host"], "lgn.bjut.edu.cn:802")
-        self.assertEqual(dict(params_wl)["wlan_user_mac"], "")
+        url_wl, params_wl, headers_wl = client.build_login_request(None, "wireless")
+        self.assertEqual(url_wl, "https://wlgn.bjut.edu.cn/drcom/login")
+        self.assertEqual(headers_wl["Host"], "wlgn.bjut.edu.cn")
+        self.assertEqual(headers_wl["Referer"], "https://wlgn.bjut.edu.cn/")
+        p_dict = dict(params_wl)
+        self.assertEqual(p_dict["callback"], "dr1003")
+        self.assertEqual(p_dict["DDDDD"], "S202500001")
+        self.assertEqual(p_dict["upass"], "secret@1")
+        self.assertEqual(p_dict["0MKKey"], "123456")
+        self.assertEqual(p_dict["terminal_type"], "1")
+        self.assertEqual(p_dict["jsVersion"], "4.1")
+        langs = [v for k, v in params_wl if k == "lang"]
+        self.assertEqual(langs, ["zh-cn", "zh"])
+        # Ensure password redaction masks upass in error logs
+        redacted = client._redact_sensitive("url: /drcom/login?DDDDD=S202500001&upass=secret%401&0MKKey=123456")
+        self.assertNotIn("secret", redacted)
+        self.assertIn("upass=******", redacted)
 
     def test_classify_hardware_port(self):
         classify = BJUTAutoLogin._classify_hardware_port

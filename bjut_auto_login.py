@@ -6,6 +6,7 @@
 
 import locale
 import os
+import random
 import requests
 import re
 import json
@@ -297,6 +298,7 @@ class BJUTAutoLogin:
         # 2) 按去往校园网门户的路由 / 系统主接口 / 默认路由判断
         for probe_dev in (
             self._macos_route_interface('lgn.bjut.edu.cn'),
+            self._macos_route_interface('wlgn.bjut.edu.cn'),
             self._macos_primary_interface(),
             self._macos_route_interface('default'),
         ):
@@ -334,42 +336,55 @@ class BJUTAutoLogin:
     
     def get_v46ip(self):
         """
-        从用户信息页获取v46ip
+        从用户信息页获取v46ip（优先 lgn，失败时回退 wlgn）
         :return: v46ip字符串
         """
-        try:
-            response = self.session.get('https://lgn.bjut.edu.cn/a79.htm', timeout=10)
-            response.raise_for_status()
-            
-            # 查找v46ip参数
-            pattern = r"v46ip='([^']+)'"
-            match = re.search(pattern, response.text)
-            
-            if match:
-                v46ip = match.group(1)
-                print(f"获取到v46ip: {v46ip}")
-                return v46ip
-            else:
-                print("未找到v46ip参数")
-                return None
-                
-        except requests.RequestException as e:
-            print(f"获取v46ip失败: {e}")
-            return None
+        urls = (
+            ('https://wlgn.bjut.edu.cn/a79.htm', 'https://lgn.bjut.edu.cn/a79.htm')
+            if self.network_type == 'wireless'
+            else ('https://lgn.bjut.edu.cn/a79.htm', 'https://wlgn.bjut.edu.cn/a79.htm')
+        )
+        last_err = None
+        for url in urls:
+            try:
+                response = self.session.get(url, timeout=10)
+                response.raise_for_status()
 
-    def build_login_request(self, v46ip, network_type=None):
+                # 查找v46ip参数
+                pattern = r"v46ip='([^']+)'"
+                match = re.search(pattern, response.text)
+
+                if match:
+                    v46ip = match.group(1)
+                    print(f"获取到v46ip: {v46ip}")
+                    return v46ip
+            except requests.RequestException as e:
+                last_err = e
+
+        if last_err is not None:
+            print(f"获取v46ip失败: {last_err}")
+        else:
+            print("未找到v46ip参数")
+        return None
+
+    @staticmethod
+    def _redact_sensitive(text):
+        """脱敏日志中的密码参数，避免写入日志文件。"""
+        return re.sub(r'((?:upass|user_password)=)[^&\s\'"]+', r'\1******', str(text))
+
+    def build_login_request(self, v46ip=None, network_type=None):
         """
         根据网络类型构建登录请求
-        :param v46ip: IP地址
+        :param v46ip: IP地址（有线网必填，无线网 wlgn 入口不强依赖）
         :param network_type: 指定网络类型，默认使用 self.network_type
         :return: (login_url, params, headers)
         """
         net_type = self.normalize_network_type(network_type) if network_type else self.network_type
-        encrypted_username = self.enc_pwd(self.username)
-        encrypted_password = self.enc_pwd(self.password)
-        encrypted_ip = self.enc_pwd(v46ip)
 
         if net_type == 'wired':
+            encrypted_username = self.enc_pwd(self.username)
+            encrypted_password = self.enc_pwd(self.password)
+            encrypted_ip = self.enc_pwd(v46ip or '')
             login_url = "http://lgn.bjut.edu.cn:801/eportal/portal/login"
             params = [
                 ('callback', '726427262623'),
@@ -402,35 +417,31 @@ class BJUTAutoLogin:
                 'Referer': 'http://lgn.bjut.edu.cn/',
             }
         else:
-            login_url = "https://lgn.bjut.edu.cn:802/eportal/portal/login"
+            login_url = "https://wlgn.bjut.edu.cn/drcom/login"
             params = [
-                ('callback', '726427262623'),
-                ('login_method', '27'),
-                ('user_account', encrypted_username),
-                ('user_password', encrypted_password),
-                ('wlan_user_ip', encrypted_ip),
-                ('wlan_user_ipv6', ''),
-                ('wlan_user_mac', ''),
-                ('wlan_vlan_id', '26'),
-                ('wlan_ac_ip', ''),
-                ('wlan_ac_name', ''),
-                ('authex_enable', ''),
-                ('jsVersion', '2238243824'),
-                ('login_ip_type', '26'),
-                ('terminal_type', '27'),
-                ('lang', '6c7e3b7578'),
-                ('program_index', '79225954737327212323222f212e2723'),
-                ('page_index', '755e577b7c4e27212323222f212e2320'),
-                ('encrypt', '1'),
-                ('v', '7207'),
+                ('callback', 'dr1003'),
+                ('DDDDD', self.username),
+                ('upass', self.password),
+                ('0MKKey', '123456'),
+                ('R1', '0'),
+                ('R2', ''),
+                ('R3', '0'),
+                ('R6', '0'),
+                ('para', '00'),
+                ('v6ip', ''),
+                ('terminal_type', '1'),
+                ('lang', 'zh-cn'),
+                ('jsVersion', '4.1'),
+                ('v', str(random.randint(1000, 9999))),
+                ('lang', 'zh'),
             ]
             headers = {
                 'Accept': '*/*',
                 'Accept-Encoding': 'gzip, deflate, br',
                 'Cache-Control': 'no-cache',
                 'Connection': 'keep-alive',
-                'Host': 'lgn.bjut.edu.cn:802',
-                'Referer': 'https://lgn.bjut.edu.cn/',
+                'Host': 'wlgn.bjut.edu.cn',
+                'Referer': 'https://wlgn.bjut.edu.cn/',
             }
 
         return login_url, params, headers
@@ -440,6 +451,10 @@ class BJUTAutoLogin:
         向指定认证入口发送登录请求。
         :return: (succeeded: bool, network_error: bool)
         """
+        if net_type == 'wired' and not v46ip:
+            print("有线网登录缺少 v46ip，跳过有线入口")
+            return False, True
+
         login_url, params, headers = self.build_login_request(v46ip, network_type=net_type)
         try:
             print(f"正在尝试登录{('有线网' if net_type == 'wired' else '无线网')}...")
@@ -449,14 +464,15 @@ class BJUTAutoLogin:
             response_text = response.text
             print(f"登录响应: {response_text}")
 
-            if "Portal协议认证成功" in response_text or '"result":1' in response_text:
+            if ("Portal协议认证成功" in response_text
+                    or re.search(r'"result"\s*:\s*1\b', response_text)):
                 print("✅ 校园网登录成功！")
                 return True, False
             else:
                 print("❌ 校园网登录失败")
                 return False, False
         except requests.RequestException as e:
-            print(f"登录请求失败: {e}")
+            print(f"登录请求失败: {self._redact_sensitive(e)}")
             return False, True
 
     def login(self, v46ip=None):
@@ -467,14 +483,16 @@ class BJUTAutoLogin:
         """
         if v46ip is None:
             v46ip = self.get_v46ip()
-            if v46ip is None:
-                print("无法获取v46ip，登录失败")
-                return False
 
         if self.auto_detect:
             detected, detail = self.detect_network_type(v46ip=v46ip)
             self.network_type = detected
             print(f"自动识别网络类型: {('有线网' if detected == 'wired' else '无线网')} [{detail}]")
+
+        if self.network_type == 'wired' and v46ip is None:
+            if not self.auto_detect:
+                print("无法获取v46ip，登录失败")
+                return False
 
         ok, net_err = self._send_login_request(v46ip, self.network_type)
         if ok:
@@ -483,6 +501,8 @@ class BJUTAutoLogin:
         # 自动模式下若首选认证入口连接失败/超时，自动回退另一个入口再试一次
         if self.auto_detect and net_err:
             alt_type = 'wireless' if self.network_type == 'wired' else 'wired'
+            if alt_type == 'wired' and not v46ip:
+                return False
             print(f"首选入口不可达，自动回退尝试{('有线网' if alt_type == 'wired' else '无线网')}...")
             ok, _ = self._send_login_request(v46ip, alt_type)
             if ok:

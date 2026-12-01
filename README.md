@@ -5,7 +5,7 @@
 ## 功能特性
 
 - **智能网络探测与防劫持**：通过 Captive Portal 特征校验真实外网连通性，已联网自动跳过，断网自动重连。
-- **有线 / 无线自动识别**：根据校园网门户分配的 `v46ip` 与本机物理网卡（macOS `networksetup`、Windows `Get-NetAdapter`/`ipconfig`、Linux `/sys/class/net`）自动识别 `wired`（`:801`）或 `wireless`（`:802`），首选入口不可达时自动回退另一入口。
+- **有线 / 无线自动识别**：根据校园网门户分配的 `v46ip` 与本机物理网卡（macOS `networksetup`、Windows `Get-NetAdapter`/`ipconfig`、Linux `/sys/class/net`）自动识别有线 `wired`（`lgn.bjut.edu.cn:801`）或无线 `wireless`（`wlgn.bjut.edu.cn/drcom/login`），首选入口不可达时自动回退另一入口。
 - **三层代理绕过**：自动忽略 `HTTP_PROXY` / `HTTPS_PROXY` / 系统代理直连内网门户，开着 Clash / Mihomo / Sing-box 等代理软件也能正常认证。
 - **多账号与统一 CLI (`bjut`)**：支持添加、切换默认账号与别名，一键查询剩余流量、消费保护可透支额度及当前在线终端列表。
 - **跨平台后台守护**：支持 **Windows 计划任务**、**macOS `launchd`**、**Linux `systemd` / `cron`** 定时巡检与开机/登录自启。

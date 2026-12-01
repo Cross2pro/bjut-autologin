@@ -183,7 +183,7 @@ chmod +x setup_cron.sh run.sh
   - **macOS**：通过 `networksetup -listallhardwareports`、`ifconfig` 与路由表匹配持有 `v46ip` 的物理网卡。
   - **Windows**：通过 `Get-NetIPAddress` + `Get-NetAdapter`（回退 `ipconfig`）匹配持有 `v46ip` 的非虚拟物理网卡（自动排除 WSL / Hyper-V / WireGuard / TUN 等虚拟网卡）。
   - **Linux**：通过 `ip -4 -o addr`、`ip route` 与 `/sys/class/net/<iface>/wireless` 判断物理有线/无线接口。
-  - 当首选认证端口（有线 `:801` / 无线 `:802`）连接超时或不可达时，自动回退尝试另一端口。
+  - 当首选认证入口（有线 `lgn.bjut.edu.cn:801` / 无线 `wlgn.bjut.edu.cn/drcom/login`）连接超时或不可达时，自动回退尝试另一入口。
 - 如需强制指定网络类型，可设置环境变量 `BJUT_NETWORK_TYPE=wired` 或 `BJUT_NETWORK_TYPE=wireless`，或使用 `bjut login -t wireless`。
 
 ### 2. 额度数据来源与换算公式
