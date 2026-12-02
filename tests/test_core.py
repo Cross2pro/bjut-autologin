@@ -17,9 +17,11 @@ if ROOT not in sys.path:
 import accounts
 import bjut
 import bjut_auto_login_with_config
+import bjut_watch
 from bjut_auto_login import BJUTAutoLogin
 import config
 import quota
+import requests
 
 
 class TestBJUTAutoLogin(unittest.TestCase):
@@ -107,6 +109,100 @@ class TestBJUTAutoLogin(unittest.TestCase):
             self.assertTrue(client.login(v46ip="10.19.1.2"))
             self.assertEqual(mock_send.call_count, 2)
             self.assertEqual(client.network_type, "wireless")
+
+    def test_check_campus_status_and_zero_traffic_probe(self):
+        client = BJUTAutoLogin("S202500001", "secret", network_type="auto")
+
+        # 1) Online via intranet chkstatus -> 0 external traffic
+        resp_on = mock.Mock(status_code=200, text='dr1002({"result":1,"v46ip":"10.19.5.254"})')
+        with mock.patch.object(client.session, "get", return_value=resp_on) as mock_get:
+            self.assertEqual(client.check_campus_status(), ("online", "10.19.5.254", "wlgn.bjut.edu.cn"))
+            self.assertTrue(client.check_network_status())
+            for call in mock_get.call_args_list:
+                self.assertIn("bjut.edu.cn/drcom/chkstatus", call.args[0])
+
+        # 2) Offline via intranet chkstatus -> immediately False without external fallback
+        resp_off = mock.Mock(status_code=200, text='dr1002({"result":0,"v46ip":"10.19.5.254"})')
+        with mock.patch.object(client.session, "get", return_value=resp_off) as mock_get:
+            self.assertEqual(client.check_campus_status(), ("offline", "10.19.5.254", "wlgn.bjut.edu.cn"))
+            self.assertFalse(client.check_network_status())
+            self.assertEqual(mock_get.call_count, 2)
+
+        # 3) Unreachable intranet -> respects allow_external_fallback & uses 204 probe
+        resp_204 = mock.Mock(status_code=204, text="")
+        with mock.patch.object(
+            client.session, "get",
+            side_effect=[requests.ConnectionError("no wlgn"), requests.ConnectionError("no lgn")]
+        ):
+            self.assertFalse(client.check_network_status(allow_external_fallback=False))
+
+        with mock.patch.object(
+            client.session, "get",
+            side_effect=[requests.ConnectionError("no wlgn"), requests.ConnectionError("no lgn"), resp_204]
+        ) as mock_get:
+            self.assertTrue(client.check_network_status(allow_external_fallback=True))
+            self.assertIn("generate_204", mock_get.call_args_list[-1].args[0])
+
+
+class TestCampusWatcher(unittest.TestCase):
+    def test_watcher_zero_traffic_transitions_and_relogin(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_file = os.path.join(tmpdir, "watch.log")
+            logger = bjut_watch.RotatingLogger(log_path=log_file, quiet=True, max_bytes=120)
+            probe = BJUTAutoLogin("", "", network_type="auto")
+            watcher = bjut_watch.CampusWatcher(
+                interval=20,
+                unreachable_interval=60,
+                logger=logger,
+                probe_client=probe,
+            )
+
+            # Online twice -> logs only on first state transition
+            with mock.patch.object(probe, "check_campus_status", return_value=("online", "10.19.5.254", "wlgn.bjut.edu.cn")):
+                self.assertEqual(watcher.check_once("startup"), 20.0)
+                with open(log_file, encoding="utf-8") as f:
+                    first_lines = f.read().splitlines()
+                self.assertEqual(watcher.check_once("heartbeat"), 20.0)
+                with open(log_file, encoding="utf-8") as f:
+                    second_lines = f.read().splitlines()
+                self.assertEqual(len(first_lines), 1)
+                self.assertEqual(len(second_lines), 1)
+
+            # Unreachable -> backs off silently without attempting login
+            with mock.patch.object(probe, "check_campus_status", return_value=("unreachable", None, None)), \
+                 mock.patch.object(bjut_watch, "resolve_account") as mock_resolve:
+                self.assertEqual(watcher.check_once("heartbeat"), 60.0)
+                mock_resolve.assert_not_called()
+
+            # Offline -> triggers login with v46ip and verifies online via chkstatus
+            fake_login_client = mock.Mock()
+            fake_login_client.network_type = "wireless"
+            fake_login_client.login.return_value = True
+            with mock.patch.object(
+                probe, "check_campus_status",
+                side_effect=[
+                    ("offline", "10.19.5.254", "wlgn.bjut.edu.cn"),
+                    ("online", "10.19.5.254", "wlgn.bjut.edu.cn"),
+                ]
+            ), \
+                 mock.patch.object(bjut_watch, "resolve_account", return_value=("S202500001", "secret", "wireless", "主号")), \
+                 mock.patch.object(watcher, "_build_login_client", return_value=fake_login_client), \
+                 mock.patch("time.sleep"):
+                self.assertEqual(watcher.check_once("network-event"), 20.0)
+                fake_login_client.login.assert_called_once_with(v46ip="10.19.5.254")
+                self.assertEqual(watcher.last_state, "online")
+                self.assertEqual(watcher.fail_count, 0)
+
+            # Offline + failed login -> exponential backoff (5s, 10s)
+            fake_login_client.login.return_value = False
+            with mock.patch.object(probe, "check_campus_status", return_value=("offline", "10.19.5.254", "wlgn.bjut.edu.cn")), \
+                 mock.patch.object(bjut_watch, "resolve_account", return_value=("S202500001", "secret", "wireless", "")), \
+                 mock.patch.object(watcher, "_build_login_client", return_value=fake_login_client):
+                self.assertEqual(watcher.check_once("heartbeat"), 5.0)
+                self.assertEqual(watcher.check_once("heartbeat"), 10.0)
+
+            # Verify rotation created backup when exceeding 120 bytes
+            self.assertTrue(os.path.exists(log_file + ".1"))
 
 
 class TestAccountsAndCLI(unittest.TestCase):

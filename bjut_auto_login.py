@@ -54,6 +54,7 @@ class BJUTAutoLogin:
         self.session.headers.update({
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
         })
+        self._preferred_portal = None
 
     def normalize_network_type(self, network_type):
         """
@@ -511,28 +512,99 @@ class BJUTAutoLogin:
 
         return False
     
-    def check_network_status(self):
+    def _portal_hosts_order(self):
+        """返回校内状态探测门户主机顺序（优先复用上次可用主机以保持长连接）。"""
+        if self._preferred_portal == 'lgn.bjut.edu.cn':
+            return ('lgn.bjut.edu.cn', 'wlgn.bjut.edu.cn')
+        if self._preferred_portal == 'wlgn.bjut.edu.cn':
+            return ('wlgn.bjut.edu.cn', 'lgn.bjut.edu.cn')
+        if not self.auto_detect and self.network_type == 'wired':
+            return ('lgn.bjut.edu.cn', 'wlgn.bjut.edu.cn')
+        return ('wlgn.bjut.edu.cn', 'lgn.bjut.edu.cn')
+
+    @staticmethod
+    def _parse_chkstatus_response(text):
+        """解析 Dr.COM chkstatus JSONP/JSON 响应，返回 dict 或 None。"""
+        if not text:
+            return None
+        s = text.strip()
+        m = re.search(r'\{.*\}', s, re.S)
+        if not m:
+            return None
+        try:
+            data = json.loads(m.group(0))
+        except (ValueError, TypeError):
+            return None
+        if not isinstance(data, dict) or 'result' not in data:
+            return None
+        return data
+
+    def check_campus_status(self, timeout=3):
         """
-        检查是否已真正连上互联网（能正确识别强制门户 captive portal）
+        通过校内免流 Dr.COM 状态接口探测校园网认证状态（0 外网计费流量）。
+        :return: (state, v46ip, portal_host)
+            - state: 'online'（已认证在线）/ 'offline'（在校内但未认证）/ 'unreachable'（不在校内或门户不可达）
+            - v46ip: 门户返回的本机 IPv4/v46ip（可能为 None）
+            - portal_host: 响应的校内门户主机名（可能为 None）
+        """
+        for host in self._portal_hosts_order():
+            url = f"http://{host}/drcom/chkstatus"
+            try:
+                r = self.session.get(
+                    url,
+                    params={'callback': 'dr1002'},
+                    timeout=timeout,
+                    proxies={'http': None, 'https': None},
+                )
+                if r.status_code != 200:
+                    continue
+                data = self._parse_chkstatus_response(r.text)
+                if data is None:
+                    continue
+                self._preferred_portal = host
+                v46ip = str(data.get('v46ip') or '').strip() or None
+                is_online = str(data.get('result')).strip() == '1'
+                return ('online' if is_online else 'offline'), v46ip, host
+            except requests.RequestException:
+                continue
+        return 'unreachable', None, None
+
+    def check_network_status(self, allow_external_fallback=True):
+        """
+        检查是否已真正连上互联网（优先走校内免流 chkstatus 实现 0 外网流量探测）。
+        :param allow_external_fallback: 校内门户不可达时是否允许极简外网 204 探测兜底
         :return: 是否已连接到互联网
         """
-        s = requests.Session()
-        s.trust_env = False          # 忽略 HTTP_PROXY / HTTPS_PROXY / 系统代理
-        s.proxies = {}
-        # 1) Apple 官方强制门户探测：只有返回 Success 才算真正在线。
-        #    如果被校园网门户劫持，返回的是门户页面（不含 Success），判定为未联网。
+        campus_state, _, _ = self.check_campus_status(timeout=3)
+        if campus_state == 'online':
+            return True
+        if campus_state == 'offline':
+            return False
+        if not allow_external_fallback:
+            return False
+
+        # 校内门户不可达（例如离开校园网）时，使用极简外网 204/69B 探测兜底
+        # 1) 小米 204 接口：响应体 0 字节，排除被劫持成 200 门户页的情况
         try:
-            r = s.get('http://captive.apple.com/hotspot-detect.html',
-                      timeout=3, proxies={'http': None, 'https': None})
-            if r.status_code == 200 and 'Success' in r.text:
+            r = self.session.get(
+                'http://connect.rom.miui.com/generate_204',
+                timeout=3,
+                proxies={'http': None, 'https': None},
+                allow_redirects=False,
+            )
+            if r.status_code == 204:
                 return True
         except Exception:
             pass
-        # 2) 备用：直连百度，必须是 200 且内容确实是百度（排除门户劫持页）
+        # 2) Apple 强制门户探测：响应体 69 字节，返回 Success 才算真正在线
         try:
-            r = s.get('http://www.baidu.com', timeout=3,
-                      proxies={'http': None, 'https': None}, allow_redirects=False)
-            if r.status_code == 200 and 'baidu' in r.text.lower():
+            r = self.session.get(
+                'http://captive.apple.com/hotspot-detect.html',
+                timeout=3,
+                proxies={'http': None, 'https': None},
+                allow_redirects=False,
+            )
+            if r.status_code == 200 and 'Success' in r.text:
                 return True
         except Exception:
             pass

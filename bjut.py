@@ -21,6 +21,7 @@ import sys
 
 import accounts
 import bjut_auto_login_with_config
+import bjut_watch
 from bjut_auto_login import BJUTAutoLogin, ensure_utf8_stdio
 import quota
 
@@ -155,12 +156,28 @@ def cmd_login(args):
     return bjut_auto_login_with_config.main(args)
 
 
+def cmd_watch(args):
+    """启动校内 0 外网流量心跳 + 网络事件监听守护进程。"""
+    return bjut_watch.main(args)
+
+
 def cmd_status(args):
     """查看当前网络连通状态、校园网门户 IP 与网卡识别结果。"""
     client = BJUTAutoLogin("", "", network_type="auto")
-    online = client.check_network_status()
-    print("外网状态: %s" % ("✔ 已连接互联网" if online else "✘ 未联网 / 待认证"))
-    v46ip = client.get_v46ip()
+    campus_state, v46ip, portal = client.check_campus_status(timeout=3)
+    if campus_state == "online":
+        online = True
+        print("门户状态: ✔ 校园网已认证在线 (%s, 0外网流量探测)" % portal)
+    elif campus_state == "offline":
+        online = False
+        print("门户状态: ✘ 校园网未认证 / 已掉线 (%s)" % portal)
+    else:
+        online = client.check_network_status(allow_external_fallback=True)
+        print("外网状态: %s (校内门户不可达)" % ("✔ 已连接互联网" if online else "✘ 未联网"))
+    if not v46ip and campus_state != "unreachable":
+        v46ip = client.get_v46ip()
+    if v46ip:
+        print("门户 IP : %s" % v46ip)
     detected, detail = client.detect_network_type(v46ip=v46ip)
     print("识别类型: %s (%s)" % ("有线网 (wired)" if detected == "wired" else "无线网 (wireless)", detail))
     acc = accounts.default_account()
@@ -247,6 +264,7 @@ def cmd_devices(args):
 
 COMMANDS = {
     "login": (cmd_login, "探测网络并自动登录 [-f|--force] [账号]"),
+    "watch": (cmd_watch, "运行 0 外网流量心跳 + 网络事件监听守护进程 [--interval 20]"),
     "status": (cmd_status, "查看当前网络与门户识别状态"),
     "quota": (cmd_quota, "查询额度（含在线设备）[账号]"),
     "devices": (cmd_devices, "查看在线设备 [账号]"),

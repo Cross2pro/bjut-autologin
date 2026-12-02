@@ -73,44 +73,28 @@ powershell -ExecutionPolicy Bypass -File .\setup_task_windows.ps1 setup -Interva
   ln -sf "$PWD/bin/autologin" ~/bin/autologin
   ```
 
-### 2. LaunchAgent 定时探测
+### 2. LaunchAgent 零流量守护进程（推荐）
 
-创建 `~/Library/LaunchAgents/local.autologin.bjut.plist`（`StartInterval = 600` 每 10 分钟探测一次，`RunAtLoad = true` 登录即运行）：
+使用内置脚本一键安装常驻守护进程（`KeepAlive = true`、`RunAtLoad = true`）：
 
-```xml
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>local.autologin.bjut</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>/bin/bash</string>
-        <string>/Users/你的用户名/Library/Application Support/bjut-autologin/run.sh</string>
-        <string>-q</string>
-    </array>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>StartInterval</key>
-    <integer>600</integer>
-</dict>
-</plist>
+```bash
+chmod +x setup_launchd_macos.sh bjut_watch.py
+./setup_launchd_macos.sh install        # 默认每 20 秒校内 0 外网流量心跳 + macOS 事件即时监听
+./setup_launchd_macos.sh install 15     # 可选：自定义心跳间隔为 15 秒
 ```
+
+工作原理：
+- **事件触发（0 流量、秒级响应）**：通过 macOS 原生 `SystemConfiguration` (`SCDynamicStore`) 监听 `IPv4` / `DNS` / `AirPort` / `Link` 变化，并检测系统休眠唤醒；Wi-Fi 重连、切换网卡或开盖瞬间自动检测重连。
+- **静默掉线心跳（0 字节外网计费流量）**：每 20 秒复用 HTTP 长连接探测校内免流接口 `http://wlgn.bjut.edu.cn/drcom/chkstatus`（自动回退 `lgn.bjut.edu.cn`），覆盖校园网网关静默踢下线场景；离开校园网自动静默等待。
+- **低噪日志与动态账号**：只在状态变化或重连时写入 `launchd.log`（超过 2MB 自动轮转）；每次重连实时读取 `bjut use` 的默认账号，切号无需重启守护进程。
 
 常用运维命令：
 
 ```bash
-# 加载并启用任务
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.autologin.bjut.plist
-# 查看任务状态
-launchctl print gui/$(id -u)/local.autologin.bjut
-# 立即手动触发一次
-launchctl kickstart -k gui/$(id -u)/local.autologin.bjut
-# 查看日志
-tail -f "$HOME/Library/Application Support/bjut-autologin/launchd.log"
-# 停止/卸载
-launchctl bootout gui/$(id -u) local.autologin.bjut
+./setup_launchd_macos.sh status         # 查看运行状态、PID 与最近日志
+./setup_launchd_macos.sh restart        # 重启守护进程
+./setup_launchd_macos.sh logs 50        # 查看最近 50 行日志
+./setup_launchd_macos.sh uninstall      # 停止并卸载守护进程
 ```
 
 ### 3. macOS 禁止强制门户自动弹窗
@@ -204,5 +188,5 @@ chmod +x setup_cron.sh run.sh
 校园网门户属于内网地址，认证与外网探活请求必须直连，已做三层保障：
 
 1. `BJUTAutoLogin` 与 `quota` 的 `requests.Session` 均设置 `trust_env = False` 与 `proxies = {}`，忽略环境变量代理与系统级代理。
-2. `check_network_status()` 使用独立直连 Session 请求 Captive Portal 探针，防止本地代理返回假阳性或劫持响应。
-3. `run.sh`、`run.ps1`、`bin/bjut`、`bin/bjut.cmd` 在启动前清空 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` 并注入 `NO_PROXY=*`。
+2. `check_campus_status()` 与 `check_network_status()` 均强制直连（`proxies={'http': None, 'https': None}`），优先请求校内免流 `/drcom/chkstatus`（0 外网流量），防止本地代理返回假阳性或劫持响应。
+3. `bjut_watch.py`、`run.sh`、`run.ps1`、`bin/bjut`、`bin/bjut.cmd` 在启动前清空 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` 并注入 `NO_PROXY=*`。

@@ -4,11 +4,11 @@
 
 ## 功能特性
 
-- **智能网络探测与防劫持**：通过 Captive Portal 特征校验真实外网连通性，已联网自动跳过，断网自动重连。
+- **0 外网流量探活与断网即时重连**：优先请求校内免流状态接口（`/drcom/chkstatus`，0 字节外网计费流量），离开校内时以极简 `204` 探针兜底；macOS 守护进程结合原生 `SCDynamicStore` 监听网络变化与休眠唤醒，实现秒级重连。
 - **有线 / 无线自动识别**：根据校园网门户分配的 `v46ip` 与本机物理网卡（macOS `networksetup`、Windows `Get-NetAdapter`/`ipconfig`、Linux `/sys/class/net`）自动识别有线 `wired`（`lgn.bjut.edu.cn:801`）或无线 `wireless`（`wlgn.bjut.edu.cn/drcom/login`），首选入口不可达时自动回退另一入口。
 - **三层代理绕过**：自动忽略 `HTTP_PROXY` / `HTTPS_PROXY` / 系统代理直连内网门户，开着 Clash / Mihomo / Sing-box 等代理软件也能正常认证。
 - **多账号与统一 CLI (`bjut`)**：支持添加、切换默认账号与别名，一键查询剩余流量、消费保护可透支额度及当前在线终端列表。
-- **跨平台后台守护**：支持 **Windows 计划任务**、**macOS `launchd`**、**Linux `systemd` / `cron`** 定时巡检与开机/登录自启。
+- **跨平台后台守护**：支持 **macOS `launchd` 零流量常驻守护**、**Windows 计划任务**、**Linux `systemd` / `cron`** 定时巡检与开机/登录自启。
 
 ---
 
@@ -84,7 +84,15 @@ python bjut.py login -f
   ./setup_cron.sh remove   # 移除任务
   ```
 
-- **macOS（`launchd`）与 Linux（`systemd --user`）**：
+- **macOS（`launchd` 零流量守护进程，推荐）**：
+  ```bash
+  chmod +x setup_launchd_macos.sh bjut_watch.py
+  ./setup_launchd_macos.sh install     # 默认每 20 秒校内 0 流量心跳 + 网络/唤醒即时重连
+  ./setup_launchd_macos.sh status      # 查看守护状态与最近日志
+  ./setup_launchd_macos.sh uninstall   # 卸载守护进程
+  ```
+
+- **Linux（`systemd --user`）与详细运维**：
   详见 [DEPLOY.md](DEPLOY.md)。
 
 ---
@@ -96,6 +104,7 @@ python bjut.py login -f
 ```bash
 bjut                     # 查看帮助
 bjut login [-f] [账号]   # 探测网络并在断网时自动登录（-f 强制重连）
+bjut watch [--interval 20] # 运行校内 0 外网流量心跳 + 网络事件守护进程
 bjut status              # 查看当前联网状态与网卡识别详情
 bjut quota [账号]        # 查询套餐流量、真实可用额度与在线设备
 bjut devices [账号]      # 仅查看当前在线设备列表（自动标记本机 IP）
@@ -123,17 +132,19 @@ bjut whoami              # 显示当前默认账号
 
 ```text
 bjut-autologin/
-├── bjut.py                        # 统一命令行入口（登录/状态/额度/设备/多账号管理）
-├── bjut_auto_login.py             # 校园网门户认证核心实现（加密、探活、跨平台网卡识别）
+├── bjut.py                        # 统一命令行入口（登录/守护/状态/额度/设备/多账号管理）
+├── bjut_auto_login.py             # 校园网门户认证核心实现（加密、0流量校内探活、跨平台网卡识别）
 ├── bjut_auto_login_with_config.py # 读取账号库/配置的自动登录入口
+├── bjut_watch.py                  # 零外网流量心跳 + macOS 原生网络事件监听守护进程
 ├── main.py                        # 兼容入口（转发至统一自动登录流程）
 ├── accounts.py                    # 多账号存储层（~/.config/bjut/accounts.json）
 ├── quota.py                       # 自助服务系统（jfself.bjut.edu.cn）额度与设备查询
 ├── captcha_ocr.swift              # macOS 原生 Vision 框架验证码识别源码
 ├── config.py                      # 环境变量与本地配置加载器
 ├── config.local.py.example        # 本地配置文件模板
-├── run.sh                         # macOS / Linux 探测重连运行脚本
-├── run.ps1                        # Windows PowerShell 探测重连运行脚本
+├── run.sh                         # macOS / Linux 单次探测重连脚本
+├── run.ps1                        # Windows PowerShell 单次探测重连脚本
+├── setup_launchd_macos.sh         # macOS launchd 零流量守护进程管理脚本
 ├── setup_cron.sh                  # Linux / Unix CRON 定时任务管理脚本
 ├── setup_task_windows.ps1         # Windows 计划任务管理脚本
 ├── bin/                           # 快捷命令包装（bjut / autologin 及其 Windows .cmd 脚本）
